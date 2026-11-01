@@ -77,10 +77,14 @@ public class ParquetUtil {
                 String columnName = columnChunkMetaData.getPath().toDotString();
                 Statistics<?> midStats;
                 if (!resultStats.containsKey(columnName)) {
-                    midStats = stats;
+                    midStats = stats.copy();
                 } else {
                     midStats = resultStats.get(columnName);
+                    boolean nullCountKnown = midStats.isNumNullsSet() && stats.isNumNullsSet();
                     midStats.mergeStatistics(stats);
+                    if (!nullCountKnown) {
+                        midStats.setNumNulls(-1);
+                    }
                 }
                 resultStats.put(columnName, midStats);
             }

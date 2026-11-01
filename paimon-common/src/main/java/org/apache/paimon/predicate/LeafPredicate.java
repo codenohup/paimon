@@ -285,12 +285,19 @@ public class LeafPredicate implements Predicate {
         int index = fieldRef.index();
         DataType type = fieldRef.type();
 
-        Object min = get(minValues, index, type);
-        Object max = get(maxValues, index, type);
         Long nullCount =
                 nullCounts.size() == 0 || nullCounts.isNullAt(index)
                         ? null
                         : nullCounts.getLong(index);
+        if (function instanceof IsNull || function instanceof IsNotNull) {
+            if (nullCount != null && nullCount < 0) {
+                nullCount = null;
+            }
+            return function.test(type, rowCount, null, null, nullCount, literals);
+        }
+
+        Object min = get(minValues, index, type);
+        Object max = get(maxValues, index, type);
         if (nullCount == null || rowCount != nullCount) {
             // missing null counts
             // not all null

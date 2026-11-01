@@ -28,6 +28,9 @@ import org.apache.paimon.data.InternalVector;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.variant.Variant;
 
+import java.util.Collections;
+import java.util.Map;
+
 /** The array which is made up by several rows. */
 public class DataEvolutionArray implements InternalArray {
 
@@ -46,16 +49,34 @@ public class DataEvolutionArray implements InternalArray {
      */
     private final long missingFieldLong;
 
+    /**
+     * Overrides null counts by output column index without changing the physical stats rows.
+     *
+     * <p>Missing entries use the file mapping. An explicit null entry means unknown and must not
+     * fall back to the file count.
+     */
+    private final Map<Integer, Long> fieldNullCounts;
+
     public DataEvolutionArray(int rowNumber, int[] rowOffsets, int[] fieldOffsets) {
         this(rowNumber, rowOffsets, fieldOffsets, NO_MISSING_FIELD_FALLBACK);
     }
 
     public DataEvolutionArray(
             int rowNumber, int[] rowOffsets, int[] fieldOffsets, long missingFieldLong) {
+        this(rowNumber, rowOffsets, fieldOffsets, missingFieldLong, Collections.emptyMap());
+    }
+
+    public DataEvolutionArray(
+            int rowNumber,
+            int[] rowOffsets,
+            int[] fieldOffsets,
+            long missingFieldLong,
+            Map<Integer, Long> fieldNullCounts) {
         this.rows = new InternalArray[rowNumber];
         this.rowOffsets = rowOffsets;
         this.fieldOffsets = fieldOffsets;
         this.missingFieldLong = missingFieldLong;
+        this.fieldNullCounts = fieldNullCounts;
     }
 
     public void setRow(int pos, InternalArray row) {
@@ -90,6 +111,9 @@ public class DataEvolutionArray implements InternalArray {
 
     @Override
     public boolean isNullAt(int pos) {
+        if (fieldNullCounts.containsKey(pos)) {
+            return fieldNullCounts.get(pos) == null;
+        }
         // rowOffsets[pos] == -1: field is absent from every file in the group, so every
         //   logical row is null for it; with missingFieldLong set this is encoded as a
         //   known count rather than "unknown stats" (isNullAt=false), so non-IS-NULL
@@ -128,6 +152,9 @@ public class DataEvolutionArray implements InternalArray {
 
     @Override
     public long getLong(int pos) {
+        if (fieldNullCounts.containsKey(pos)) {
+            return fieldNullCounts.get(pos);
+        }
         if (rowOffsets[pos] == -1 && missingFieldLong != NO_MISSING_FIELD_FALLBACK) {
             return missingFieldLong;
         }

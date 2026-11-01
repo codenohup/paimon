@@ -25,6 +25,7 @@ import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.format.SimpleColStats;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.FileSource;
@@ -37,6 +38,7 @@ import org.apache.paimon.reader.DataEvolutionRow;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.stats.SimpleStatsConverter;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.Range;
@@ -44,6 +46,9 @@ import org.apache.paimon.utils.RowRangeIndex;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -389,6 +394,79 @@ public class DataEvolutionFileStoreScanTest {
         assertThat(pruned)
                 .extracting(e -> e.file().fileName())
                 .containsExactlyInAnyOrder("data-b1-0.blob", "data-b2-0.blob");
+    }
+
+    @Test
+    public void testEvolutionNullCountsWithoutOverrides() {
+        int[] rowOffsets = {0, -1, -2};
+        int[] fieldOffsets = {0, -1, -1};
+        BinaryArray fileStats = BinaryArray.fromLongArray(new Long[] {3L});
+
+        DataEvolutionArray withoutFallback = new DataEvolutionArray(1, rowOffsets, fieldOffsets);
+        withoutFallback.setRow(0, fileStats);
+        assertThat(withoutFallback.isNullAt(0)).isFalse();
+        assertThat(withoutFallback.getLong(0)).isEqualTo(3L);
+        assertThat(withoutFallback.isNullAt(1)).isTrue();
+        assertThat(withoutFallback.isNullAt(2)).isTrue();
+
+        DataEvolutionArray withFallback = new DataEvolutionArray(1, rowOffsets, fieldOffsets, 10L);
+        withFallback.setRow(0, fileStats);
+        assertThat(withFallback.isNullAt(0)).isFalse();
+        assertThat(withFallback.getLong(0)).isEqualTo(3L);
+        assertThat(withFallback.isNullAt(1)).isFalse();
+        assertThat(withFallback.getLong(1)).isEqualTo(10L);
+        assertThat(withFallback.isNullAt(2)).isTrue();
+    }
+
+    @Test
+    public void testEvolutionNullCountOverrides() {
+        Map<Integer, Long> fieldNullCounts = new HashMap<>();
+        fieldNullCounts.put(2, 0L);
+        fieldNullCounts.put(5, 10L);
+        fieldNullCounts.put(6, null);
+        DataEvolutionArray nullCounts =
+                new DataEvolutionArray(
+                        2,
+                        new int[] {0, 1, -2, -1, -2, 0, 0},
+                        new int[] {1, 0, -1, -1, -1, 0, 1},
+                        10L,
+                        fieldNullCounts);
+        BinaryArray[] fileStats = {
+            BinaryArray.fromLongArray(new Long[] {null, 7L}),
+            BinaryArray.fromLongArray(new Long[] {3L})
+        };
+        nullCounts.setRows(fileStats);
+
+        assertThat(nullCounts.size()).isEqualTo(7);
+        assertThat(nullCounts.isNullAt(0)).isFalse();
+        assertThat(nullCounts.getLong(0)).isEqualTo(7L);
+        assertThat(nullCounts.isNullAt(1)).isFalse();
+        assertThat(nullCounts.getLong(1)).isEqualTo(3L);
+        assertThat(nullCounts.isNullAt(3)).isFalse();
+        assertThat(nullCounts.getLong(3)).isEqualTo(10L);
+        assertThat(nullCounts.isNullAt(4)).isTrue();
+
+        assertThat(nullCounts.isNullAt(2)).isFalse();
+        assertThat(nullCounts.getLong(2)).isZero();
+        assertThat(nullCounts.isNullAt(5)).isFalse();
+        assertThat(nullCounts.getLong(5)).isEqualTo(10L);
+        assertThat(nullCounts.isNullAt(6)).isTrue();
+        assertThat(fileStats[0].isNullAt(0)).isTrue();
+        assertThat(fileStats[0].getLong(1)).isEqualTo(7L);
+    }
+
+    @Test
+    public void testEvolutionNullCountOverridesToLongArray() {
+        DataEvolutionArray nullCounts =
+                new DataEvolutionArray(
+                        1,
+                        new int[] {0, -2, -1},
+                        new int[] {0, -1, -1},
+                        10L,
+                        Collections.singletonMap(1, 0L));
+        nullCounts.setRow(0, BinaryArray.fromLongArray(new Long[] {3L}));
+
+        assertThat(nullCounts.toLongArray()).containsExactly(3L, 0L, 10L);
     }
 
     @Test
@@ -779,7 +857,7 @@ public class DataEvolutionFileStoreScanTest {
     }
 
     @Test
-    public void testEvolutionStatsKeepDedicatedVectorFieldAsUnknown() {
+    public void testEvolutionStatsUsePhysicalColumnStatsFromDedicatedFile() {
         Schema schema = createSchema("f0", "f1", "f2");
         TableSchema tableSchema = TableSchema.create(0L, schema);
         schemas.put(0L, tableSchema);
@@ -816,7 +894,12 @@ public class DataEvolutionFileStoreScanTest {
                         new EvolutionStatsCache());
 
         DataEvolutionArray nullCounts = (DataEvolutionArray) result.nullCounts();
-        assertThat(nullCounts.isNullAt(2)).isTrue();
+        assertThat(nullCounts.isNullAt(2)).isFalse();
+        assertThat(nullCounts.getLong(2)).isZero();
+        assertThat(result.minValues().isNullAt(2)).isTrue();
+        assertThat(result.maxValues().isNullAt(2)).isTrue();
+        assertThat(mayMatch(result, new PredicateBuilder(tableSchema.logicalRowType()).isNull(2)))
+                .isFalse();
 
         Predicate predicate = new PredicateBuilder(tableSchema.logicalRowType()).isNotNull(2);
         assertThat(
@@ -826,6 +909,502 @@ public class DataEvolutionFileStoreScanTest {
                                 result.maxValues(),
                                 result.nullCounts()))
                 .isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0L, 3L, 10L})
+    public void testVectorNullCountsUseLatestCompleteProvider(long nullCount) {
+        TableSchema tableSchema = createVectorSchema();
+        RowType rowType = tableSchema.logicalRowType();
+        ManifestEntry older =
+                vectorEntry(rowType, "older.vector.vortex", 1L, 0L, 10L, nullCount == 0 ? 10L : 0L);
+        ManifestEntry latest = vectorEntry(rowType, "latest.vector.vortex", 2L, 0L, 10L, nullCount);
+
+        assertVectorNullCount(tableSchema, nullCount, latest, vectorAnchor(), older);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0,0,true", "4,6,true", "1,2,false"})
+    public void testRolledVectorNullCounts(
+            long leftNullCount, long rightNullCount, boolean withNormalFile) {
+        TableSchema tableSchema = createVectorSchema();
+        RowType rowType = tableSchema.logicalRowType();
+        ManifestEntry left = vectorEntry(rowType, "left.vector.vortex", 1L, 0L, 4L, leftNullCount);
+        ManifestEntry right =
+                vectorEntry(rowType, "right.vector.vortex", 1L, 4L, 6L, rightNullCount);
+        ManifestEntry[] entries =
+                withNormalFile
+                        ? new ManifestEntry[] {right, vectorAnchor(), left}
+                        : new ManifestEntry[] {right, left};
+
+        assertVectorNullCount(tableSchema, leftNullCount + rightNullCount, entries);
+    }
+
+    @Test
+    public void testRolledVectorNullCountsWithUpdates() {
+        TableSchema tableSchema = createVectorSchema();
+        RowType rowType = tableSchema.logicalRowType();
+        ManifestEntry anchor = vectorAnchor();
+        ManifestEntry old = vectorEntry(rowType, "old.vector.vortex", 1L, 0L, 10L, 10L);
+        ManifestEntry left = vectorEntry(rowType, "left.vector.vortex", 2L, 0L, 4L, 0L);
+        ManifestEntry right = vectorEntry(rowType, "right.vector.vortex", 3L, 4L, 6L, 0L);
+        ManifestEntry updated = vectorEntry(rowType, "updated.vector.vortex", 4L, 0L, 4L, 4L);
+
+        assertVectorNullCount(tableSchema, 0L, right, left, old, anchor);
+        assertVectorNullCount(tableSchema, 4L, anchor, old, left, right, updated);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {1L, 2L, 4L})
+    public void testRolledVectorNullCountsWithSpanningOlderFile(long rightSequence) {
+        TableSchema tableSchema = createVectorSchema();
+        RowType rowType = tableSchema.logicalRowType();
+        ManifestEntry left = vectorEntry(rowType, "left.vector.vortex", 3L, 0L, 4L, 1L);
+        ManifestEntry spanning = vectorEntry(rowType, "spanning.vector.vortex", 2L, 0L, 10L, null);
+        ManifestEntry right =
+                vectorEntry(rowType, "right.vector.vortex", rightSequence, 4L, 6L, 2L);
+
+        assertVectorNullCount(
+                tableSchema, rightSequence > 2L ? 3L : null, right, left, spanning, vectorAnchor());
+    }
+
+    @Test
+    public void testVectorNullCountsStayUnknown() {
+        TableSchema tableSchema = createVectorSchema();
+        RowType rowType = tableSchema.logicalRowType();
+        ManifestEntry anchor = vectorAnchor();
+        ManifestEntry left = vectorEntry(rowType, "left.vector.vortex", 1L, 0L, 4L, 0L);
+        ManifestEntry right = vectorEntry(rowType, "right.vector.vortex", 2L, 4L, 6L, 0L);
+        ManifestEntry full = vectorEntry(rowType, "full.vector.vortex", 1L, 0L, 10L, 0L);
+
+        for (ManifestEntry[] entries :
+                new ManifestEntry[][] {
+                    {anchor, left},
+                    {anchor, right},
+                    {anchor, left, vectorEntry(rowType, "gap.vector.vortex", 2L, 5L, 5L, 0L)},
+                    {anchor, right, vectorEntry(rowType, "overlap.vector.vortex", 1L, 0L, 5L, 0L)},
+                    {anchor, right, vectorEntry(rowType, "tied.vector.vortex", 2L, 0L, 5L, 0L)},
+                    {anchor, full, vectorEntry(rowType, "partial.vector.vortex", 4L, 3L, 3L, 0L)},
+                    {anchor, full, vectorEntry(rowType, "tied-full.vector.vortex", 1L, 0L, 10L, 0L)}
+                }) {
+            assertVectorNullCount(tableSchema, null, entries);
+        }
+
+        for (Long count : Arrays.asList(null, -1L, 7L)) {
+            assertVectorNullCount(
+                    tableSchema,
+                    null,
+                    anchor,
+                    left,
+                    right,
+                    vectorEntry(rowType, "invalid.vector.vortex", 4L, 4L, 6L, count));
+        }
+        for (String[] statsColumns :
+                Arrays.<String[]>asList(null, new String[] {"embedding"}, new String[0])) {
+            ManifestEntry missingStats =
+                    createManifestEntryWithDifferentColsAndFileName(
+                            "missing-stats.vector.vortex",
+                            0L,
+                            new String[] {"embedding"},
+                            statsColumns,
+                            SimpleStats.EMPTY_STATS,
+                            4L,
+                            4L,
+                            6L);
+            assertVectorNullCount(tableSchema, null, anchor, left, right, missingStats);
+        }
+        SimpleStats truncatedStats =
+                new SimpleStatsConverter(rowType)
+                        .toBinaryAllMode(
+                                new SimpleColStats[] {
+                                    new SimpleColStats(null, null, 0L),
+                                    new SimpleColStats(null, null, 0L)
+                                });
+        ManifestEntry missingCount =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "short-counts.vector.parquet",
+                        0L,
+                        new String[] {"id", "embedding"},
+                        null,
+                        new SimpleStats(
+                                truncatedStats.minValues(),
+                                truncatedStats.maxValues(),
+                                BinaryArray.fromLongArray(new Long[] {0L})),
+                        4L,
+                        4L,
+                        6L);
+        assertVectorNullCount(tableSchema, null, anchor, left, right, missingCount);
+    }
+
+    @Test
+    public void testNullCountsFollowPhysicalColumnGroups() {
+        TableSchema tableSchema = createColumnGroupSchema();
+        ManifestEntry normal =
+                columnGroupEntry(
+                        tableSchema,
+                        "normal.parquet",
+                        new String[] {"id", "inline_vector"},
+                        new String[] {"inline_vector"},
+                        0L,
+                        0L,
+                        10L,
+                        3L);
+        ManifestEntry left =
+                columnGroupEntry(
+                        tableSchema,
+                        "left.vector.vortex",
+                        new String[] {"first_vector", "second_vector", "tag", "untracked"},
+                        new String[] {"second_vector", "tag", "first_vector"},
+                        1L,
+                        0L,
+                        4L,
+                        4L,
+                        0L,
+                        0L);
+        ManifestEntry right =
+                columnGroupEntry(
+                        tableSchema,
+                        "right.vector.vortex",
+                        new String[] {"tag", "second_vector", "untracked", "first_vector"},
+                        new String[] {"first_vector", "second_vector", "tag"},
+                        2L,
+                        4L,
+                        6L,
+                        0L,
+                        6L,
+                        0L);
+        EvolutionStats stats =
+                DataEvolutionFileStoreScan.evolutionStats(
+                        tableSchema,
+                        scanTableSchema,
+                        Arrays.asList(right, left, normal),
+                        new EvolutionStatsCache());
+        assertThat(stats.nullCounts().getLong(1)).isEqualTo(3L);
+        assertThat(stats.nullCounts().getLong(2)).isZero();
+        assertThat(stats.nullCounts().getLong(3)).isEqualTo(10L);
+        assertThat(stats.nullCounts().getLong(4)).isZero();
+        assertThat(stats.nullCounts().isNullAt(5)).isTrue();
+        assertThat(stats.nullCounts().getLong(6)).isEqualTo(10L);
+        PredicateBuilder builder = new PredicateBuilder(tableSchema.logicalRowType());
+        assertThat(mayMatch(stats, builder.isNull(2))).isFalse();
+        assertThat(mayMatch(stats, builder.isNotNull(3))).isFalse();
+        assertThat(mayMatch(stats, builder.isNull(4))).isFalse();
+        assertThat(mayMatch(stats, builder.isNotNull(5))).isTrue();
+        assertThat(mayMatch(stats, builder.equal(5, 5))).isTrue();
+        assertThat(mayMatch(stats, builder.isNotNull(6))).isFalse();
+    }
+
+    @Test
+    public void testSplitStatsPreserveNormalFileStats() {
+        TableSchema tableSchema = createColumnGroupSchema();
+        RowType rowType = tableSchema.logicalRowType();
+        ManifestEntry normal =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "normal.parquet",
+                        0L,
+                        new String[] {"id", "inline_vector", "tag"},
+                        new String[] {"tag", "inline_vector"},
+                        new SimpleStatsConverter(
+                                        rowType.project(Arrays.asList("tag", "inline_vector")))
+                                .toBinaryAllMode(
+                                        new SimpleColStats[] {
+                                            new SimpleColStats(1, 9, 0L),
+                                            new SimpleColStats(null, null, 3L)
+                                        }),
+                        0L,
+                        0L,
+                        10L);
+        ManifestEntry updatedNormal =
+                createManifestEntryWithDifferentColsAndFileName(
+                        "updated.parquet",
+                        0L,
+                        new String[] {"tag"},
+                        new String[] {"tag"},
+                        new SimpleStatsConverter(rowType.project(Collections.singletonList("tag")))
+                                .toBinaryAllMode(
+                                        new SimpleColStats[] {new SimpleColStats(100, 200, 0L)}),
+                        2L,
+                        0L,
+                        10L);
+        ManifestEntry old =
+                columnGroupEntry(
+                        tableSchema,
+                        "old.vector.vortex",
+                        new String[] {"first_vector", "second_vector"},
+                        new String[0],
+                        0L,
+                        0L,
+                        10L);
+        ManifestEntry left =
+                columnGroupEntry(
+                        tableSchema,
+                        "left.vector.vortex",
+                        new String[] {"first_vector", "second_vector"},
+                        new String[] {"second_vector", "first_vector"},
+                        1L,
+                        0L,
+                        4L,
+                        4L,
+                        0L);
+        ManifestEntry right =
+                columnGroupEntry(
+                        tableSchema,
+                        "right.vector.vortex",
+                        new String[] {"first_vector", "second_vector"},
+                        new String[] {"first_vector"},
+                        1L,
+                        4L,
+                        6L,
+                        0L);
+
+        for (List<ManifestEntry> entries :
+                Arrays.asList(
+                        Arrays.asList(normal, updatedNormal, old, left, right),
+                        Arrays.asList(right, left, old, updatedNormal, normal))) {
+            EvolutionStats stats =
+                    DataEvolutionFileStoreScan.evolutionStats(
+                            tableSchema, scanTableSchema, entries, new EvolutionStatsCache());
+            assertThat(stats.rowCount()).isEqualTo(10L);
+            assertThat(stats.minValues().getInt(4)).isEqualTo(100);
+            assertThat(stats.maxValues().getInt(4)).isEqualTo(200);
+            assertThat(stats.nullCounts().getLong(4)).isZero();
+            assertThat(stats.nullCounts().isNullAt(0)).isTrue();
+            assertThat(stats.nullCounts().getLong(1)).isEqualTo(3L);
+            assertThat(stats.nullCounts().getLong(2)).isZero();
+            assertThat(stats.minValues().isNullAt(2)).isTrue();
+            assertThat(stats.maxValues().isNullAt(2)).isTrue();
+            assertThat(stats.nullCounts().isNullAt(3)).isTrue();
+            assertThat(stats.nullCounts().getLong(6)).isEqualTo(10L);
+            PredicateBuilder builder = new PredicateBuilder(rowType);
+            assertThat(mayMatch(stats, builder.equal(4, 9))).isFalse();
+            assertThat(mayMatch(stats, builder.isNull(2))).isFalse();
+            assertThat(mayMatch(stats, builder.isNull(3))).isTrue();
+            assertThat(mayMatch(stats, builder.isNotNull(3))).isTrue();
+        }
+    }
+
+    @Test
+    public void testSharedFileUpdatesResolveEachColumnIndependently() {
+        TableSchema tableSchema = createColumnGroupSchema();
+        ManifestEntry shared =
+                columnGroupEntry(
+                        tableSchema,
+                        "shared.vector.vortex",
+                        new String[] {"first_vector", "second_vector"},
+                        new String[] {"second_vector", "first_vector"},
+                        1L,
+                        0L,
+                        10L,
+                        10L,
+                        10L);
+        ManifestEntry left =
+                columnGroupEntry(
+                        tableSchema,
+                        "left.vector.vortex",
+                        new String[] {"first_vector"},
+                        new String[] {"first_vector"},
+                        2L,
+                        0L,
+                        4L,
+                        0L);
+        ManifestEntry right =
+                columnGroupEntry(
+                        tableSchema,
+                        "right.vector.vortex",
+                        new String[] {"first_vector"},
+                        new String[] {"first_vector"},
+                        3L,
+                        4L,
+                        6L,
+                        0L);
+        EvolutionStats stats =
+                DataEvolutionFileStoreScan.evolutionStats(
+                        tableSchema,
+                        scanTableSchema,
+                        Arrays.asList(shared, right, vectorAnchor(), left),
+                        new EvolutionStatsCache());
+        assertThat(stats.nullCounts().getLong(2)).isZero();
+        assertThat(stats.nullCounts().getLong(3)).isEqualTo(10L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"payload.blob,0", "payload.blob,10", "inline.parquet,0", "inline.parquet,10"})
+    public void testVectorNullCountsWithBlobFiles(String fileName, long nullCount) {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("embedding", DataTypes.VECTOR(3, DataTypes.FLOAT()))
+                        .column("payload", DataTypes.BLOB())
+                        .build();
+        TableSchema tableSchema = TableSchema.create(0L, schema);
+        schemas.put(0L, tableSchema);
+        ManifestEntry vector =
+                vectorEntry(
+                        tableSchema.logicalRowType(), "embedding.vector.vortex", 1L, 0L, 10L, 0L);
+        ManifestEntry blob =
+                columnGroupEntry(
+                        tableSchema,
+                        fileName,
+                        new String[] {"payload"},
+                        new String[] {"payload"},
+                        1L,
+                        0L,
+                        10L,
+                        nullCount);
+        EvolutionStats stats =
+                DataEvolutionFileStoreScan.evolutionStats(
+                        tableSchema,
+                        scanTableSchema,
+                        Arrays.asList(vectorAnchor(), vector, blob),
+                        new EvolutionStatsCache());
+        PredicateBuilder builder = new PredicateBuilder(tableSchema.logicalRowType());
+        assertThat(stats.nullCounts().getLong(1)).isZero();
+        assertThat(mayMatch(stats, builder.isNull(1))).isFalse();
+        boolean unknown = fileName.endsWith(".blob");
+        assertThat(stats.nullCounts().isNullAt(2)).isEqualTo(unknown);
+        assertThat(mayMatch(stats, builder.isNull(2))).isEqualTo(unknown || nullCount > 0);
+        assertThat(mayMatch(stats, builder.isNotNull(2))).isEqualTo(unknown || nullCount < 10);
+    }
+
+    private TableSchema createColumnGroupSchema() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("inline_vector", DataTypes.VECTOR(4, DataTypes.DOUBLE()))
+                        .column("first_vector", DataTypes.VECTOR(3, DataTypes.FLOAT()))
+                        .column("second_vector", DataTypes.VECTOR(2, DataTypes.DOUBLE()))
+                        .column("tag", DataTypes.INT())
+                        .column("untracked", DataTypes.INT())
+                        .column("missing_vector", DataTypes.VECTOR(3, DataTypes.FLOAT()))
+                        .build();
+        TableSchema tableSchema = TableSchema.create(0L, schema);
+        schemas.put(0L, tableSchema);
+        return tableSchema;
+    }
+
+    private ManifestEntry columnGroupEntry(
+            TableSchema schema,
+            String fileName,
+            String[] writeColumns,
+            String[] statsColumns,
+            long sequence,
+            long firstRowId,
+            long rowCount,
+            Long... nullCounts) {
+        SimpleColStats[] columnStats =
+                Arrays.stream(nullCounts)
+                        .map(count -> new SimpleColStats(null, null, count))
+                        .toArray(SimpleColStats[]::new);
+        SimpleStats stats =
+                new SimpleStatsConverter(
+                                schema.logicalRowType().project(Arrays.asList(statsColumns)))
+                        .toBinaryAllMode(columnStats);
+        return createManifestEntryWithDifferentColsAndFileName(
+                fileName,
+                schema.id(),
+                writeColumns,
+                statsColumns,
+                stats,
+                sequence,
+                firstRowId,
+                rowCount);
+    }
+
+    private TableSchema createVectorSchema() {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("embedding", DataTypes.VECTOR(3, DataTypes.FLOAT()))
+                        .build();
+        TableSchema tableSchema = TableSchema.create(0L, schema);
+        schemas.put(0L, tableSchema);
+        return tableSchema;
+    }
+
+    private ManifestEntry vectorAnchor() {
+        return createManifestEntryWithDifferentColsAndFileName(
+                "base.parquet",
+                0L,
+                new String[] {"id"},
+                new String[0],
+                SimpleStats.EMPTY_STATS,
+                0L,
+                0L,
+                10L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0,true", "10,true", ",true", ",false"})
+    public void testVectorStatsFollowLatestNormalFileProvider(Long nullCount, boolean hasStats) {
+        TableSchema tableSchema = createVectorSchema();
+        RowType rowType = tableSchema.logicalRowType();
+        long conflictingCount = Long.valueOf(0L).equals(nullCount) ? 10L : 0L;
+        ManifestEntry older = vectorEntry(rowType, "older.parquet", 0L, 0L, 10L, conflictingCount);
+        ManifestEntry latest =
+                hasStats
+                        ? vectorEntry(rowType, "latest.parquet", 1L, 0L, 10L, nullCount)
+                        : createManifestEntryWithDifferentColsAndFileName(
+                                "latest.parquet",
+                                0L,
+                                new String[] {"embedding"},
+                                new String[0],
+                                SimpleStats.EMPTY_STATS,
+                                1L,
+                                0L,
+                                10L);
+        ManifestEntry vector =
+                vectorEntry(rowType, "dedicated.vector.vortex", 2L, 0L, 10L, conflictingCount);
+
+        assertVectorNullCount(tableSchema, nullCount, vector, older, latest);
+    }
+
+    private boolean mayMatch(EvolutionStats stats, Predicate predicate) {
+        return predicate.test(
+                stats.rowCount(), stats.minValues(), stats.maxValues(), stats.nullCounts());
+    }
+
+    private ManifestEntry vectorEntry(
+            RowType rowType,
+            String fileName,
+            long sequence,
+            long firstRowId,
+            long rowCount,
+            Long nullCount) {
+        SimpleStats stats =
+                new SimpleStatsConverter(rowType.project(new int[] {1}))
+                        .toBinaryAllMode(
+                                new SimpleColStats[] {new SimpleColStats(null, null, nullCount)});
+        return createManifestEntryWithDifferentColsAndFileName(
+                fileName,
+                0L,
+                new String[] {"embedding"},
+                new String[] {"embedding"},
+                stats,
+                sequence,
+                firstRowId,
+                rowCount);
+    }
+
+    private void assertVectorNullCount(
+            TableSchema schema, Long expectedNullCount, ManifestEntry... entries) {
+        EvolutionStats stats =
+                DataEvolutionFileStoreScan.evolutionStats(
+                        schema, scanTableSchema, Arrays.asList(entries), new EvolutionStatsCache());
+        Long actualNullCount =
+                stats.nullCounts().isNullAt(1) ? null : stats.nullCounts().getLong(1);
+        assertThat(actualNullCount)
+                .as(
+                        "null count for files %s",
+                        Arrays.stream(entries)
+                                .map(entry -> entry.file().fileName())
+                                .collect(Collectors.toList()))
+                .isEqualTo(expectedNullCount);
+        assertThat(stats.rowCount()).isEqualTo(10L);
+        PredicateBuilder builder = new PredicateBuilder(schema.logicalRowType());
+        assertThat(mayMatch(stats, builder.isNull(1)))
+                .isEqualTo(expectedNullCount == null || expectedNullCount > 0);
+        assertThat(mayMatch(stats, builder.isNotNull(1)))
+                .isEqualTo(expectedNullCount == null || expectedNullCount < stats.rowCount());
     }
 
     @Test
@@ -1099,7 +1678,9 @@ public class DataEvolutionFileStoreScanTest {
                         null,
                         null,
                         FileSource.APPEND,
-                        Arrays.stream(valueStatsCols).collect(Collectors.toList()),
+                        valueStatsCols == null
+                                ? null
+                                : Arrays.stream(valueStatsCols).collect(Collectors.toList()),
                         null,
                         firstRowId,
                         Arrays.stream(writeCols).collect(Collectors.toList()));

@@ -162,6 +162,29 @@ See [File Layout and Reads](./data-evolution-file-layout) for range diagrams,
 column-version selection, and the distinction between an omitted column, explicit
 `NULL`, and a BLOB placeholder.
 
+### Filtering on NULL vectors
+
+The Java reader can skip a file group for `embedding IS NULL` when its null
+count is zero, or for `embedding IS NOT NULL` when every vector is null.
+To collect just the null count for a vector column, set the column's statistics
+mode before writing, for example in Spark SQL:
+
+```sql
+ALTER TABLE target_table SET TBLPROPERTIES ('fields.embedding.stats-mode' = 'counts');
+```
+
+The Parquet writer counts rows where the entire vector is null. A vector
+containing null elements still counts as a present vector. This applies to
+vectors stored alongside ordinary columns and to dedicated files written with
+`vector.file.format=parquet`.
+
+For dedicated files, the reader can add counts across files that together
+cover the group's row-ID range. It keeps the group if the current files cover
+only part of that range, if only part of a file contributes, or if a required
+count is unknown. For example, older Parquet files can lack the definition-level
+histograms needed to count null vectors. Changing the statistics mode affects
+new writes.
+
 ## Partial Updates
 
 For a normal-column update, the write path preserves the file contract through

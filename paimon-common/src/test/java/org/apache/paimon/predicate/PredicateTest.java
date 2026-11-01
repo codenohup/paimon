@@ -296,6 +296,14 @@ public class PredicateTest {
         assertThat(test(predicate, 3, new SimpleColStats[] {new SimpleColStats(5, 7, 1L)}))
                 .isEqualTo(true);
 
+        assertThat(test(predicate, 3, new SimpleColStats[] {new SimpleColStats(null, null, 0L)}))
+                .isFalse();
+        assertThat(test(predicate, 3, new SimpleColStats[] {new SimpleColStats(null, null, 1L)}))
+                .isTrue();
+        assertThat(test(predicate, 2, new SimpleColStats[] {new SimpleColStats(null, null, -1L)}))
+                .isTrue();
+        assertThat(test(predicate, 3, new SimpleColStats[] {SimpleColStats.NONE})).isTrue();
+
         assertThat(predicate.negate().orElse(null)).isEqualTo(builder.isNotNull(0));
     }
 
@@ -309,10 +317,15 @@ public class PredicateTest {
 
         assertThat(test(predicate, 3, new SimpleColStats[] {new SimpleColStats(6, 7, 0L)}))
                 .isEqualTo(true);
+        assertThat(test(predicate, 3, new SimpleColStats[] {new SimpleColStats(null, null, 0L)}))
+                .isTrue();
         assertThat(test(predicate, 3, new SimpleColStats[] {new SimpleColStats(5, 7, 1L)}))
                 .isEqualTo(true);
         assertThat(test(predicate, 3, new SimpleColStats[] {new SimpleColStats(null, null, 3L)}))
                 .isEqualTo(false);
+        assertThat(test(predicate, 2, new SimpleColStats[] {new SimpleColStats(null, null, -1L)}))
+                .isTrue();
+        assertThat(test(predicate, 3, new SimpleColStats[] {SimpleColStats.NONE})).isTrue();
 
         assertThat(predicate.negate().orElse(null)).isEqualTo(builder.isNull(0));
     }

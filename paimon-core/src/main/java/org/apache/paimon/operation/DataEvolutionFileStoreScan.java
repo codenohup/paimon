@@ -50,9 +50,13 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -413,7 +417,6 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
                                                 .dataFileSchema().fields().stream()
                                                 .map(DataField::id))
                         .collect(Collectors.toSet());
-        // exclude blob and vector-store files, useless for predicate eval
         List<ManifestEntry> normalMetas =
                 metas.stream()
                         .filter(entry -> !isBlobFile(entry.file().fileName()))
@@ -495,6 +498,10 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
             }
             fieldOffsets[j] = fieldOffset;
         }
+
+        Map<Integer, Long> vectorNullCounts =
+                collectVectorNullCounts(
+                        schema, scanTableSchema, metas, groupStart, groupEnd, evolutionStatsCache);
         DataEvolutionRow finalMin =
                 new DataEvolutionRow(normalMetas.size(), rowOffsets, fieldOffsets);
         DataEvolutionRow finalMax =
@@ -504,7 +511,12 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         // prune non-null comparisons (e.g. `extra2 = 'x'`) instead of falling back to
         // "unknown stats -> keep" in LeafPredicate.test.
         DataEvolutionArray finalNullCounts =
-                new DataEvolutionArray(normalMetas.size(), rowOffsets, fieldOffsets, groupRowCount);
+                new DataEvolutionArray(
+                        normalMetas.size(),
+                        rowOffsets,
+                        fieldOffsets,
+                        groupRowCount,
+                        vectorNullCounts);
 
         finalMin.setRows(min);
         finalMax.setRows(max);
@@ -512,8 +524,155 @@ public class DataEvolutionFileStoreScan extends AppendOnlyFileStoreScan {
         return new EvolutionStats(groupRowCount, finalMin, finalMax, finalNullCounts);
     }
 
+    /**
+     * Collects group-wide null counts from vector-store files, keyed by output column index.
+     *
+     * <p>Columns without usable stats are omitted. BLOB files are excluded because physical nulls
+     * may be placeholders for older values.
+     */
+    private static Map<Integer, Long> collectVectorNullCounts(
+            TableSchema schema,
+            Function<Long, TableSchema> scanTableSchema,
+            List<ManifestEntry> metas,
+            long groupStart,
+            long groupEnd,
+            EvolutionStatsCache evolutionStatsCache) {
+        List<DataFileMeta> vectorFiles =
+                metas.stream()
+                        .map(ManifestEntry::file)
+                        .filter(file -> isVectorStoreFile(file.fileName()))
+                        .collect(Collectors.toList());
+        if (vectorFiles.isEmpty()) {
+            return Collections.emptyMap();
+        }
+
+        // The read planner takes normal-file columns before vector-store columns, even when
+        // the normal file has no statistics for the column.
+        Set<Integer> normalFieldIds =
+                metas.stream()
+                        .filter(entry -> !isDedicatedFile(entry.file()))
+                        .flatMap(
+                                entry ->
+                                        evolutionStatsCache.get(scanTableSchema, entry.file())
+                                                .dataFileSchema().fields().stream())
+                        .map(DataField::id)
+                        .collect(Collectors.toSet());
+        Set<Integer> vectorFieldIds =
+                vectorFiles.stream()
+                        .flatMap(
+                                file ->
+                                        evolutionStatsCache.get(scanTableSchema, file)
+                                                .dataFileSchema().fields().stream())
+                        .map(DataField::id)
+                        .collect(Collectors.toSet());
+        List<DataField> vectorFields =
+                schema.fields().stream()
+                        .filter(field -> vectorFieldIds.contains(field.id()))
+                        .filter(field -> !normalFieldIds.contains(field.id()))
+                        .collect(Collectors.toList());
+
+        Map<Integer, Long> vectorNullCounts = new HashMap<>();
+        for (DataField field : vectorFields) {
+            List<DataFileMeta> fieldFiles =
+                    vectorFiles.stream()
+                            .filter(
+                                    file ->
+                                            evolutionStatsCache
+                                                            .get(scanTableSchema, file)
+                                                            .fieldStats(field.id())
+                                                    != null)
+                            .collect(Collectors.toList());
+            fieldFiles.sort(
+                    Comparator.comparingLong(DataFileMeta::nonNullFirstRowId)
+                            .thenComparing(
+                                    Comparator.comparingLong(DataFileMeta::maxSequenceNumber)
+                                            .reversed()));
+
+            List<DataFileMeta> selectedFiles =
+                    selectStatsProviders(fieldFiles, groupStart, groupEnd);
+            if (selectedFiles == null) {
+                continue;
+            }
+            boolean validStats = true;
+            long nullCount = 0;
+            for (DataFileMeta file : selectedFiles) {
+                SimpleStats stats = file.valueStats();
+                EvolutionStatsCache.FileFieldStats fileStats =
+                        evolutionStatsCache.get(scanTableSchema, file).fieldStats(field.id());
+                if (!fileStats.hasStats()
+                        || !fileStats.type().equalsIgnoreFieldId(field.type())
+                        || !isValidStats(stats, fileStats.index(), field.type(), file.rowCount())
+                        || stats.nullCounts().isNullAt(fileStats.index())) {
+                    validStats = false;
+                    break;
+                }
+                nullCount += stats.nullCounts().getLong(fileStats.index());
+            }
+            if (validStats) {
+                vectorNullCounts.put(schema.fields().indexOf(field), nullCount);
+            }
+        }
+        return vectorNullCounts;
+    }
+
+    /**
+     * Selects whole-file stats providers for one column.
+     *
+     * <p>Files must be sorted by first row ID ascending, then sequence descending. Selected files
+     * must provide the latest values over their full ranges and cover [groupStart, groupEnd]
+     * without gaps or overlaps, since whole-file counts cannot be sliced.
+     *
+     * <p>Returns null for gaps, ambiguous providers or partially used files, leaving this column's
+     * null count unknown.
+     *
+     * <pre>
+     * Group [0,9]:
+     * [0,3] seq=3, [0,9] seq=2, [4,9] seq=4 -> first and third files.
+     * [0,3] seq=3, [0,9] seq=2, [4,9] seq=1 -> unknown: spanning file supplies the tail.
+     * [0,9] seq=1, [4,9] seq=2 -> unknown: first file is partially overwritten.
+     * </pre>
+     */
+    @Nullable
+    private static List<DataFileMeta> selectStatsProviders(
+            List<DataFileMeta> files, long groupStart, long groupEnd) {
+        List<DataFileMeta> selected = new ArrayList<>();
+        PriorityQueue<DataFileMeta> earlierFiles =
+                new PriorityQueue<>(
+                        Comparator.comparingLong(DataFileMeta::maxSequenceNumber).reversed());
+        long nextRowId = groupStart;
+        long selectedSequence = Long.MIN_VALUE;
+        for (DataFileMeta file : files) {
+            Range range = file.nonNullRowIdRange();
+            if (range.from > nextRowId) {
+                return null;
+            }
+            if (range.from == nextRowId) {
+                while (!earlierFiles.isEmpty()
+                        && earlierFiles.peek().nonNullRowIdRange().to < nextRowId) {
+                    earlierFiles.poll();
+                }
+                if (!earlierFiles.isEmpty()
+                        && earlierFiles.peek().maxSequenceNumber() >= file.maxSequenceNumber()) {
+                    return null;
+                }
+                selected.add(file);
+                selectedSequence = file.maxSequenceNumber();
+                nextRowId = range.to + 1;
+            } else if (file.maxSequenceNumber() >= selectedSequence) {
+                return null;
+            }
+            earlierFiles.add(file);
+        }
+        return nextRowId == groupEnd + 1 ? selected : null;
+    }
+
     private static boolean isValidStats(
             SimpleStats stats, int fieldOffset, DataType type, long rowCount) {
+        if (fieldOffset >= stats.minValues().getFieldCount()
+                || fieldOffset >= stats.maxValues().getFieldCount()
+                || fieldOffset >= stats.nullCounts().size()) {
+            return false;
+        }
         try {
             Object min = get(stats.minValues(), fieldOffset, type);
             Object max = get(stats.maxValues(), fieldOffset, type);

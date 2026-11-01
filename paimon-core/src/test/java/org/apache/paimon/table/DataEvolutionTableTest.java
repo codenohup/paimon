@@ -23,11 +23,19 @@ import org.apache.paimon.append.dataevolution.DataEvolutionCompactCoordinator;
 import org.apache.paimon.append.dataevolution.DataEvolutionCompactTask;
 import org.apache.paimon.catalog.TableRollback;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.BinaryVector;
 import org.apache.paimon.data.BlobData;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
+import org.apache.paimon.format.FileFormat;
+import org.apache.paimon.format.FormatWriter;
+import org.apache.paimon.format.SimpleColStats;
+import org.apache.paimon.format.parquet.writer.ParquetBulkWriter;
+import org.apache.paimon.format.parquet.writer.ParquetRowDataBuilder;
+import org.apache.paimon.format.parquet.writer.StreamOutputFile;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.index.IndexPathFactory;
@@ -36,6 +44,7 @@ import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestFileMeta;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.predicate.PredicateBuilder;
@@ -43,6 +52,9 @@ import org.apache.paimon.reader.DataEvolutionFileReader;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.statistics.SimpleColStatsCollector;
+import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.stats.SimpleStatsConverter;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
@@ -57,10 +69,12 @@ import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.Pair;
 import org.apache.paimon.utils.Range;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
@@ -82,6 +96,563 @@ import static org.assertj.core.api.AssertionsForClassTypes.assertThatThrownBy;
 
 /** Test for table with data evolution. */
 public class DataEvolutionTableTest extends DataEvolutionTestBase {
+
+    @ParameterizedTest
+    @CsvSource({"false,counts", "true,counts", "true,none"})
+    public void testParquetVectorNullCountPruning(boolean dedicated, String statsMode)
+            throws Exception {
+        Schema.Builder schemaBuilder =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.FILE_FORMAT.key(), "parquet")
+                        .option(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "100")
+                        .option("fields.embedding.stats-mode", statsMode);
+        if (dedicated) {
+            schemaBuilder.option(CoreOptions.VECTOR_FILE_FORMAT.key(), "parquet");
+        }
+        Schema schema = schemaBuilder.build();
+        catalog.createTable(identifier(), schema, false);
+        FileStoreTable table = getTableDefault();
+        BinaryVector vector = BinaryVector.fromPrimitiveArray(new float[] {1F, 2F});
+        write(table, GenericRow.of(0, null), GenericRow.of(1, null));
+        write(table, GenericRow.of(2, vector), GenericRow.of(3, vector));
+        write(table, GenericRow.of(4, null), GenericRow.of(5, vector));
+
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        boolean hasStats = !"none".equals(statsMode);
+        assertParquetVectorGroups(
+                table,
+                predicates.isNull(1),
+                hasStats ? Arrays.asList(0L, 4L) : Arrays.asList(0L, 2L, 4L),
+                Arrays.asList(0, 1, 4));
+        assertParquetVectorGroups(
+                table,
+                predicates.isNotNull(1),
+                hasStats ? Arrays.asList(2L, 4L) : Arrays.asList(0L, 2L, 4L),
+                Arrays.asList(2, 3, 5));
+
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write =
+                        writeBuilder
+                                .newWrite()
+                                .withWriteType(
+                                        schema.rowType()
+                                                .project(Collections.singletonList("embedding")));
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            write.write(GenericRow.of(vector));
+            write.write(GenericRow.of(vector));
+            List<CommitMessage> messages = write.prepareCommit();
+            setFirstRowId(messages, 0L);
+            commit.commit(messages);
+        }
+        assertParquetVectorGroups(
+                table,
+                predicates.isNull(1),
+                hasStats ? Collections.singletonList(4L) : Arrays.asList(0L, 2L, 4L),
+                Collections.singletonList(4));
+        assertParquetVectorGroups(
+                table,
+                predicates.isNotNull(1),
+                Arrays.asList(0L, 2L, 4L),
+                Arrays.asList(0, 1, 2, 3, 5));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"null", "non-null", "mixed"})
+    public void testRolledParquetVectorNullCountPruning(String distribution) throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .column("other_embedding", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.FILE_FORMAT.key(), "parquet")
+                        .option(CoreOptions.VECTOR_FILE_FORMAT.key(), "parquet")
+                        .option(CoreOptions.VECTOR_TARGET_FILE_SIZE.key(), "1 b")
+                        .option(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "100")
+                        .option("fields.embedding.stats-mode", "counts")
+                        .build();
+        catalog.createTable(identifier(), schema, false);
+        FileStoreTable table = getTableDefault();
+        BinaryVector vector = BinaryVector.fromPrimitiveArray(new float[] {1F, 2F});
+        Integer[] expectedValues = vectorValues(0, 2000, "null".equals(distribution));
+        if ("mixed".equals(distribution)) {
+            for (int rowId = 0; rowId < expectedValues.length; rowId += 3) {
+                expectedValues[rowId] = null;
+            }
+        }
+        BatchWriteBuilder writeBuilder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = writeBuilder.newWrite();
+                BatchTableCommit commit = writeBuilder.newCommit()) {
+            for (int rowId = 0; rowId < 2000; rowId++) {
+                write.write(GenericRow.of(rowId, parquetVector(expectedValues[rowId]), vector));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        List<DataFileMeta> files = parquetVectorFiles(table, "embedding");
+        assertThat(files.size()).isGreaterThan(1);
+        long nextRowId = 0L;
+        for (DataFileMeta file : files) {
+            assertThat(file.firstRowId()).isEqualTo(nextRowId);
+            nextRowId += file.rowCount();
+        }
+        assertThat(nextRowId).isEqualTo(2000L);
+        assertParquetVectorResults(table, "embedding", expectedValues, false);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0,3", "7,10", "3,7"})
+    public void testParquetVectorNullCountsWithCoverageGaps(int gapStart, int gapEnd)
+            throws Exception {
+        FileStoreTable table = createParquetVectorTable(true);
+        Integer[] expectedValues = vectorValues(0, 10, false);
+        List<Range> ranges = new ArrayList<>();
+        if (gapStart > 0) {
+            writeParquetVectorRange(
+                    table, "embedding", 0L, false, Arrays.copyOfRange(expectedValues, 0, gapStart));
+            ranges.add(new Range(0, gapStart - 1));
+        }
+        if (gapEnd < 10) {
+            writeParquetVectorRange(
+                    table,
+                    "embedding",
+                    gapEnd,
+                    false,
+                    Arrays.copyOfRange(expectedValues, gapEnd, 10));
+            ranges.add(new Range(gapEnd, 9));
+        }
+        Arrays.fill(expectedValues, gapStart, gapEnd, null);
+        assertParquetVectorRanges(table, "embedding", ranges.toArray(new Range[0]));
+        assertParquetVectorResults(table, "embedding", expectedValues, true);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testParquetVectorNullCountsWithPartialUpdates(boolean initiallyNull)
+            throws Exception {
+        FileStoreTable table = createParquetVectorTable(true);
+        Integer[] expectedValues = vectorValues(0, 10, initiallyNull);
+        writeParquetVectorRange(table, "embedding", 0L, false, expectedValues);
+        Integer[] updated = vectorValues(13, 3, !initiallyNull);
+        writeParquetVectorRange(table, "embedding", 3L, false, updated);
+        System.arraycopy(updated, 0, expectedValues, 3, updated.length);
+
+        assertParquetVectorRanges(table, "embedding", new Range(0, 9), new Range(3, 5));
+        assertParquetVectorResults(table, "embedding", expectedValues, true);
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        assertParquetVectorQuery(
+                table,
+                "embedding",
+                PredicateBuilder.or(predicates.isNull(1), predicates.equal(0, 8)),
+                expectedValues,
+                initiallyNull ? Arrays.asList(0, 1, 2, 6, 7, 8, 9) : Arrays.asList(3, 4, 5, 8),
+                false);
+        assertParquetVectorQuery(
+                table,
+                "embedding",
+                PredicateBuilder.and(predicates.isNotNull(1), predicates.greaterOrEqual(0, 4)),
+                expectedValues,
+                initiallyNull ? Arrays.asList(4, 5) : Arrays.asList(6, 7, 8, 9),
+                false);
+
+        Integer[] replacement = vectorValues(20, 10, initiallyNull);
+        writeParquetVectorRange(table, "embedding", 0L, false, replacement);
+        assertParquetVectorResults(table, "embedding", replacement, false);
+    }
+
+    @Test
+    public void testParquetVectorNullCountsWithSpanningOlderFile() throws Exception {
+        FileStoreTable table = createParquetVectorTable(true);
+        writeParquetVectorRange(table, "embedding", 4L, false, vectorValues(4, 6, false));
+        writeParquetVectorRange(table, "embedding", 0L, false, vectorValues(0, 10, true));
+        writeParquetVectorRange(table, "embedding", 0L, false, vectorValues(10, 4, false));
+        Integer[] expectedValues = vectorValues(10, 10, false);
+        Arrays.fill(expectedValues, 4, 10, null);
+
+        assertParquetVectorRanges(
+                table, "embedding", new Range(0, 3), new Range(0, 9), new Range(4, 9));
+        assertParquetVectorResults(table, "embedding", expectedValues, true);
+
+        writeParquetVectorRange(table, "embedding", 4L, false, vectorValues(14, 6, false));
+        assertParquetVectorResults(table, "embedding", vectorValues(10, 10, false), false);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"none,0,true", "footer,0,false", "none,4,false", "footer,4,true", "legacy,4,false"})
+    public void testParquetVectorMissingStatsDoNotUseOlderStats(
+            String missingStats, int firstRowId, boolean updatedNull) throws Exception {
+        FileStoreTable table = createParquetVectorTable(true);
+        Integer[] expectedValues = vectorValues(0, 10, !updatedNull);
+        writeParquetVectorRange(table, "embedding", 0L, false, expectedValues);
+        if (firstRowId > 0) {
+            writeParquetVectorRange(
+                    table,
+                    "embedding",
+                    0L,
+                    false,
+                    Arrays.copyOfRange(expectedValues, 0, firstRowId));
+        }
+        Map<String, String> writeOptions = new HashMap<>();
+        if ("none".equals(missingStats)) {
+            writeOptions.put("fields.embedding.stats-mode", "none");
+        } else if ("legacy".equals(missingStats)) {
+            writeOptions.put(CoreOptions.METADATA_STATS_DENSE_STORE.key(), "false");
+        }
+        Integer[] updated = vectorValues(firstRowId + 10, 10 - firstRowId, updatedNull);
+        List<DataFileMeta> missingStatsFiles =
+                writeParquetVectorRange(
+                        table.copy(writeOptions),
+                        "embedding",
+                        firstRowId,
+                        !"none".equals(missingStats),
+                        updated);
+        assertThat(missingStatsFiles.size()).isEqualTo(1);
+        DataFileMeta missingStatsFile = missingStatsFiles.get(0);
+        if ("legacy".equals(missingStats)) {
+            assertThat(missingStatsFile.valueStatsCols()).isNull();
+            assertThat(missingStatsFile.valueStats().nullCounts().size()).isEqualTo(1);
+            assertThat(missingStatsFile.valueStats().nullCounts().isNullAt(0)).isTrue();
+        } else {
+            assertThat(missingStatsFile.valueStats().nullCounts().size()).isZero();
+        }
+        System.arraycopy(updated, 0, expectedValues, firstRowId, updated.length);
+        assertParquetVectorResults(table, "embedding", expectedValues, true);
+
+        writeParquetVectorRange(table, "embedding", firstRowId, false, updated);
+        assertParquetVectorResults(table, "embedding", expectedValues, false);
+    }
+
+    @Test
+    public void testParquetVectorNullCountsAreIndependentAcrossColumns() throws Exception {
+        FileStoreTable table = createParquetVectorTable(true);
+        writeParquetVectorRange(table, "embedding", 3L, false, vectorValues(3, 4, false));
+        Integer[] embedding = new Integer[10];
+        System.arraycopy(vectorValues(3, 4, false), 0, embedding, 3, 4);
+        assertParquetVectorResults(table, "other_embedding", new Integer[10], false);
+        writeParquetVectorRange(table, "other_embedding", 0L, false, vectorValues(20, 10, false));
+        assertParquetVectorRanges(table, "embedding", new Range(3, 6));
+        assertParquetVectorRanges(table, "other_embedding", new Range(0, 9));
+        assertParquetVectorResults(table, "embedding", embedding, true);
+        assertParquetVectorResults(table, "other_embedding", vectorValues(20, 10, false), false);
+
+        catalog.alterTable(
+                identifier(),
+                Arrays.asList(
+                        SchemaChange.removeOption("fields.embedding.stats-mode"),
+                        SchemaChange.renameColumn("embedding", "renamed"),
+                        SchemaChange.setOption("fields.renamed.stats-mode", "counts"),
+                        SchemaChange.addColumn(
+                                "added_vector", DataTypes.VECTOR(2, DataTypes.FLOAT()))),
+                false);
+        table = getTableDefault();
+        assertParquetVectorResults(table, "renamed", embedding, true);
+        assertParquetVectorResults(table, "added_vector", new Integer[10], false);
+
+        List<InternalRow> rows = new ArrayList<>();
+        for (int rowId = 0; rowId < 10; rowId++) {
+            rows.add(GenericRow.of(parquetVector(30 + rowId), null));
+        }
+        List<DataFileMeta> sharedFiles =
+                writeParquetColumns(
+                        table.copy(
+                                Collections.singletonMap(
+                                        "fields.other_embedding.stats-mode", "none")),
+                        0L,
+                        table.rowType().project(Arrays.asList("other_embedding", "renamed")),
+                        rows,
+                        false);
+        assertThat(sharedFiles.size()).isEqualTo(1);
+        assertThat(sharedFiles.get(0).writeCols())
+                .isEqualTo(Arrays.asList("other_embedding", "renamed"));
+        assertThat(sharedFiles.get(0).valueStatsCols())
+                .isEqualTo(Collections.singletonList("renamed"));
+        assertParquetVectorResults(table, "renamed", new Integer[10], false);
+        assertParquetVectorResults(table, "other_embedding", vectorValues(30, 10, false), true);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"counts,true", "counts,false", "none,true", "none,false"})
+    public void testParquetVectorNullCountsFollowNormalProvider(
+            String statsMode, boolean normalNull) throws Exception {
+        FileStoreTable table = createParquetVectorTable(false);
+        Integer[] expectedValues = vectorValues(0, 10, normalNull);
+        writeParquetVectorRange(
+                table.copy(Collections.singletonMap("fields.embedding.stats-mode", statsMode)),
+                "embedding",
+                0L,
+                false,
+                expectedValues);
+        writeParquetVectorRange(
+                table.copy(
+                        Collections.singletonMap(CoreOptions.VECTOR_FILE_FORMAT.key(), "parquet")),
+                "embedding",
+                0L,
+                false,
+                vectorValues(10, 10, !normalNull));
+        assertParquetVectorRanges(table, "embedding", new Range(0, 9));
+        assertParquetVectorResults(table, "embedding", expectedValues, "none".equals(statsMode));
+    }
+
+    private FileStoreTable createParquetVectorTable(boolean dedicated) throws Exception {
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .column("other_embedding", DataTypes.VECTOR(2, DataTypes.FLOAT()))
+                        .option(CoreOptions.ROW_TRACKING_ENABLED.key(), "true")
+                        .option(CoreOptions.DATA_EVOLUTION_ENABLED.key(), "true")
+                        .option(CoreOptions.FILE_FORMAT.key(), "parquet")
+                        .option(CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "100")
+                        .option("fields.embedding.stats-mode", "counts")
+                        .option("fields.other_embedding.stats-mode", "counts");
+        if (dedicated) {
+            schema.option(CoreOptions.VECTOR_FILE_FORMAT.key(), "parquet");
+        }
+        catalog.createTable(identifier(), schema.build(), false);
+        FileStoreTable table = getTableDefault();
+        List<InternalRow> rows = new ArrayList<>();
+        for (int rowId = 0; rowId < 10; rowId++) {
+            rows.add(GenericRow.of(rowId));
+        }
+        writeParquetColumns(
+                table, null, table.rowType().project(Collections.singletonList("id")), rows, false);
+        return table;
+    }
+
+    private static Integer[] vectorValues(int firstValue, int length, boolean nulls) {
+        Integer[] values = new Integer[length];
+        if (!nulls) {
+            for (int index = 0; index < length; index++) {
+                values[index] = firstValue + index;
+            }
+        }
+        return values;
+    }
+
+    private static BinaryVector parquetVector(Integer value) {
+        return value == null
+                ? null
+                : BinaryVector.fromPrimitiveArray(new float[] {value, value + 0.5F});
+    }
+
+    private List<DataFileMeta> writeParquetVectorRange(
+            FileStoreTable table,
+            String column,
+            long firstRowId,
+            boolean legacyFooter,
+            Integer... values)
+            throws Exception {
+        List<InternalRow> rows =
+                Arrays.stream(values)
+                        .map(value -> GenericRow.of(parquetVector(value)))
+                        .collect(Collectors.toList());
+        return writeParquetColumns(
+                table,
+                firstRowId,
+                table.rowType().project(Collections.singletonList(column)),
+                rows,
+                legacyFooter);
+    }
+
+    private List<DataFileMeta> writeParquetColumns(
+            FileStoreTable table,
+            Long firstRowId,
+            RowType writeType,
+            List<InternalRow> rows,
+            boolean legacyFooter)
+            throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite().withWriteType(writeType);
+                BatchTableCommit commit = builder.newCommit()) {
+            for (InternalRow row : rows) {
+                write.write(row);
+            }
+            List<CommitMessage> messages = write.prepareCommit();
+            if (firstRowId != null) {
+                setFirstRowId(messages, firstRowId);
+            }
+            if (legacyFooter) {
+                for (CommitMessage message : messages) {
+                    List<DataFileMeta> files =
+                            ((CommitMessageImpl) message).newFilesIncrement().newFiles();
+                    assertThat(files.size()).isEqualTo(1);
+                    files.set(
+                            0,
+                            rewriteParquetWithoutSizeStatistics(
+                                    table, message, files.get(0), writeType, rows));
+                }
+            }
+            commit.commit(messages);
+            return newFiles(messages);
+        }
+    }
+
+    private DataFileMeta rewriteParquetWithoutSizeStatistics(
+            FileStoreTable table,
+            CommitMessage message,
+            DataFileMeta file,
+            RowType writeType,
+            List<InternalRow> rows)
+            throws Exception {
+        assertThat(file.extraFiles().isEmpty()).isTrue();
+        Path path =
+                table.store()
+                        .pathFactory()
+                        .createDataFilePathFactory(message.partition(), message.bucket())
+                        .toPath(file);
+        try (PositionOutputStream out = table.fileIO().newOutputStream(path, true);
+                FormatWriter writer =
+                        new ParquetBulkWriter(
+                                new ParquetRowDataBuilder(new StreamOutputFile(out), writeType)
+                                        .withSizeStatisticsEnabled(false)
+                                        .build())) {
+            for (InternalRow row : rows) {
+                writer.addElement(row);
+            }
+        }
+        long fileSize = table.fileIO().getFileSize(path);
+        SimpleColStats[] extracted =
+                FileFormat.fromIdentifier("parquet", new Options())
+                        .createStatsExtractor(
+                                writeType,
+                                new SimpleColStatsCollector.Factory[] {
+                                    SimpleColStatsCollector.from("counts")
+                                })
+                        .get()
+                        .extract(table.fileIO(), path, fileSize);
+        assertThat(extracted).isEqualTo(new SimpleColStats[] {SimpleColStats.NONE});
+        Pair<List<String>, SimpleStats> stats =
+                new SimpleStatsConverter(
+                                writeType,
+                                Options.fromMap(table.options())
+                                        .get(CoreOptions.METADATA_STATS_DENSE_STORE))
+                        .toBinary(extracted);
+        return DataFileMeta.create(
+                file.fileName(),
+                fileSize,
+                file.rowCount(),
+                file.minKey(),
+                file.maxKey(),
+                file.keyStats(),
+                stats.getRight(),
+                file.minSequenceNumber(),
+                file.maxSequenceNumber(),
+                file.schemaId(),
+                file.level(),
+                file.extraFiles(),
+                file.creationTime(),
+                file.deleteRowCount().orElse(null),
+                file.embeddedIndex(),
+                file.fileSource().orElse(null),
+                stats.getLeft(),
+                file.externalPath().orElse(null),
+                file.firstRowId(),
+                file.writeCols(),
+                file.writeColsSequences());
+    }
+
+    private List<DataFileMeta> parquetVectorFiles(FileStoreTable table, String column) {
+        return table.store().newScan().plan().files().stream()
+                .map(ManifestEntry::file)
+                .filter(file -> file.fileName().endsWith(".vector.parquet"))
+                .filter(file -> file.writeCols().contains(column))
+                .sorted(
+                        Comparator.comparingLong(DataFileMeta::nonNullFirstRowId)
+                                .thenComparingLong(DataFileMeta::rowCount))
+                .collect(Collectors.toList());
+    }
+
+    private void assertParquetVectorRanges(FileStoreTable table, String column, Range... ranges) {
+        assertThat(
+                        parquetVectorFiles(table, column).stream()
+                                .map(DataFileMeta::nonNullRowIdRange)
+                                .collect(Collectors.toList()))
+                .isEqualTo(Arrays.asList(ranges));
+    }
+
+    private void assertParquetVectorResults(
+            FileStoreTable table, String column, Integer[] expectedValues, boolean unknownStats)
+            throws Exception {
+        PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+        int fieldIndex = table.rowType().getFieldIndex(column);
+        for (boolean selectNull : new boolean[] {true, false}) {
+            List<Integer> expectedIds = new ArrayList<>();
+            for (int rowId = 0; rowId < expectedValues.length; rowId++) {
+                if ((expectedValues[rowId] == null) == selectNull) {
+                    expectedIds.add(rowId);
+                }
+            }
+            assertParquetVectorQuery(
+                    table,
+                    column,
+                    selectNull ? predicates.isNull(fieldIndex) : predicates.isNotNull(fieldIndex),
+                    expectedValues,
+                    expectedIds,
+                    !unknownStats && expectedIds.isEmpty());
+        }
+    }
+
+    private void assertParquetVectorQuery(
+            FileStoreTable table,
+            String column,
+            Predicate predicate,
+            Integer[] expectedValues,
+            List<Integer> expectedIds,
+            boolean pruned)
+            throws Exception {
+        ReadBuilder readBuilder =
+                table.newReadBuilder()
+                        .withFilter(predicate)
+                        .withProjection(new int[] {0, table.rowType().getFieldIndex(column)});
+        TableScan.Plan plan = readBuilder.newScan().plan();
+        assertThat(plan.splits().size()).as("splits for %s", predicate).isEqualTo(pruned ? 0 : 1);
+        List<Integer> actualIds = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().executeFilter().createReader(plan)) {
+            reader.forEachRemaining(
+                    row -> {
+                        int rowId = row.getInt(0);
+                        assertThat(row.isNullAt(1)).isEqualTo(expectedValues[rowId] == null);
+                        if (expectedValues[rowId] != null) {
+                            assertThat(row.getVector(1).toFloatArray())
+                                    .isEqualTo(parquetVector(expectedValues[rowId]).toFloatArray());
+                        }
+                        actualIds.add(rowId);
+                    });
+        }
+        Collections.sort(actualIds);
+        assertThat(actualIds).as("rows for %s", predicate).isEqualTo(expectedIds);
+    }
+
+    private void assertParquetVectorGroups(
+            FileStoreTable table,
+            Predicate predicate,
+            List<Long> expectedFirstRowIds,
+            List<Integer> expectedIds)
+            throws Exception {
+        ReadBuilder readBuilder =
+                table.newReadBuilder().withFilter(predicate).withProjection(new int[] {0});
+        TableScan.Plan plan = readBuilder.newScan().plan();
+        List<Long> firstRowIds =
+                plan.splits().stream()
+                        .flatMap(split -> ((DataSplit) split).dataFiles().stream())
+                        .map(DataFileMeta::firstRowId)
+                        .distinct()
+                        .sorted()
+                        .collect(Collectors.toList());
+        assertThat(firstRowIds).isEqualTo(expectedFirstRowIds);
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader =
+                readBuilder.newRead().executeFilter().createReader(plan)) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        Collections.sort(ids);
+        assertThat(ids).isEqualTo(expectedIds);
+    }
 
     @Test
     public void testRowSidecarDisabledByDefault() throws Exception {
